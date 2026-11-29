@@ -7,6 +7,8 @@ import {
   InvalidGrantError,
   InvalidScopeError,
   InvalidTargetError,
+  InvalidTokenError,
+  TemporarilyUnavailableError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type {
   AuthorizationParams,
@@ -29,6 +31,13 @@ const ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 const AUTHORIZATION_CODE_TTL_SECONDS = 5 * 60;
 const PENDING_REQUEST_TTL_SECONDS = 10 * 60;
+/**
+ * Dynamic Client Registration is open to anyone who can reach the server (that
+ * is how Claude registers itself). To stop strangers from pushing a working
+ * Claude registration out of the store by registering many throwaway clients,
+ * the store is capped and only clients that never obtained a grant are evicted.
+ */
+const MAX_REGISTERED_CLIENTS = 25;
 
 interface AuthorizationCodeRecord {
   clientId: string;
@@ -308,13 +317,36 @@ export class MultiGmailOAuthProvider implements OAuthServerProvider {
 
   async registerClient(client: OAuthClientInformationFull): Promise<OAuthClientInformationFull> {
     if (!client.client_id) throw new Error('OAuth client ID was not generated.');
-    return this.stateStore.update((state) => ({
-      state: {
-        ...state,
-        clients: [...state.clients.filter((existing) => existing.client_id !== client.client_id), client].slice(-100),
-      },
-      result: client,
-    }));
+    return this.stateStore.update((state) => {
+      const now = Math.floor(Date.now() / 1000);
+      // A client is "in use" while it holds an unexpired refresh token or authorization code.
+      const inUse = new Set<string>();
+      for (const record of Object.values(state.refreshTokens)) {
+        if (record.expiresAt >= now) inUse.add(record.clientId);
+      }
+      for (const record of Object.values(state.authorizationCodes)) {
+        if (record.expiresAt >= now) inUse.add(record.clientId);
+      }
+
+      const clients = [...state.clients.filter((existing) => existing.client_id !== client.client_id), client];
+      // Evict the oldest clients that never obtained (or no longer hold) a grant. Clients in use are never evicted.
+      while (clients.length > MAX_REGISTERED_CLIENTS) {
+        const index = clients.findIndex((c) => !inUse.has(c.client_id) && c.client_id !== client.client_id);
+        if (index === -1) {
+          throw new TemporarilyUnavailableError('Client registration limit reached. Try again later.');
+        }
+        clients.splice(index, 1);
+      }
+
+      // Drop expired grants while the state is being rewritten anyway.
+      const authorizationCodes = Object.fromEntries(
+        Object.entries(state.authorizationCodes).filter(([, record]) => record.expiresAt >= now),
+      );
+      const refreshTokens = Object.fromEntries(
+        Object.entries(state.refreshTokens).filter(([, record]) => record.expiresAt >= now),
+      );
+      return { state: { clients, authorizationCodes, refreshTokens }, result: client };
+    });
   }
 
   async authorize(client: OAuthClientInformationFull, params: AuthorizationParams, res: Response): Promise<void> {
@@ -453,11 +485,11 @@ export class MultiGmailOAuthProvider implements OAuthServerProvider {
   async verifyAccessToken(token: string): Promise<AuthInfo> {
     const decoded = decodePayload(token);
     if (!decoded || decoded.type !== 'access' || decoded.expiresAt < Math.floor(Date.now() / 1000)) {
-      throw new Error('Invalid or expired access token.');
+      throw new InvalidTokenError('Invalid or expired access token.');
     }
     const resource = validateResource(new URL(decoded.resource));
     if (decoded.resource !== resource || !decoded.scopes.includes(MCP_SCOPE)) {
-      throw new Error('Access token is not valid for this MCP server.');
+      throw new InvalidTokenError('Access token is not valid for this MCP server.');
     }
     return {
       token,

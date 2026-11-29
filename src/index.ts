@@ -16,6 +16,19 @@ import { escapeHtml } from './html.js';
 const config = loadConfig();
 const app = express();
 app.disable('x-powered-by');
+
+// Baseline browser hardening for every response: no framing (clickjacking on the
+// consent/admin pages), no MIME sniffing, and no Referer leaking OAuth codes or
+// state tokens to other sites. ('same-origin', not 'no-referrer': with no-referrer
+// browsers send "Origin: null" on form POSTs, which would break the admin CSRF check.)
+app.use((_req, res, next) => {
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  next();
+});
 const mcpOAuthProvider = createMcpOAuthProvider();
 
 // No auth: used by uptime checks. Returns no sensitive information.
